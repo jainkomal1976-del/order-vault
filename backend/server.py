@@ -14,12 +14,13 @@ from datetime import datetime, timedelta
 import logging
 from pathlib import Path
 from urllib.parse import urlencode
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 import httpx
 from order_accuracy import (
     email_body, gmail_date, confirmed_price, confirmed_order_id,
     confirmed_status, merge_by_evidence, explicit_products,
+    MERCHANT_DOMAINS, merchant_from_sender, parse_order_message,
 )
 
 ROOT_DIR = Path(__file__).parent
@@ -240,7 +241,8 @@ class RevokeRequest(BaseModel):
 class GmailSyncRequest(BaseModel):
     access_token: str
     since_days: int = 30
-    max_messages: int = 25
+    max_messages: int = 100
+    page_token: Optional[str] = None
 
 
 class ParsedOrderItem(BaseModel):
@@ -254,10 +256,19 @@ class ParsedOrderItem(BaseModel):
     order_date: Optional[str] = None
     expected_delivery: Optional[str] = None
     actual_delivery: Optional[str] = None
-    quantity: Optional[int] = 1
+    quantity: Optional[int] = None
     order_id: Optional[str] = None
     status: Optional[str] = None
     parse_error: Optional[str] = None
+    order_total: Optional[float] = None
+    shipping_charge: Optional[float] = None
+    discount: Optional[float] = None
+    refund_amount: Optional[float] = None
+    item_id: Optional[str] = None
+    line_index: int = 0
+    event_type: Optional[str] = None
+    status_evidence: Optional[str] = None
+    unassigned_events: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 # ---------- Basic ----------
@@ -683,44 +694,7 @@ def _get_header(headers: List[Dict[str, str]], name: str) -> Optional[str]:
 
 
 def _sender_platform(from_header: Optional[str]) -> Optional[str]:
-    """Detect e-commerce platform from email sender address."""
-    if not from_header:
-        return None
-    f = from_header.lower()
-
-    # Amazon (including regional domains)
-    if any(k in f for k in ["amazon.in", "amazon.com", "amazonses.com", "auto-confirm@amazon", "shipment-tracking@amazon", "order-update@amazon"]):
-        return "Amazon"
-
-    # Flipkart
-    if any(k in f for k in ["flipkart", "fkart"]):
-        return "Flipkart"
-
-    # Myntra
-    if "myntra" in f:
-        return "Myntra"
-
-    # Ajio (Reliance)
-    if "ajio" in f:
-        return "Ajio"
-
-    # Nykaa
-    if "nykaa" in f:
-        return "Nykaa"
-
-    # Meesho
-    if "meesho" in f:
-        return "Meesho"
-
-    # Tira (Reliance beauty)
-    if "tira" in f or "tirabeauty" in f:
-        return "Tira"
-
-    # Snapdeal
-    if "snapdeal" in f:
-        return "Other"  # Can add specific support later
-
-    return None
+    return merchant_from_sender(from_header)
 
 
 def _status_from_subject(subject: Optional[str]) -> Optional[str]:
@@ -1403,35 +1377,16 @@ def _infer_status_from_age(status: str, email_date: Optional[str]) -> str:
 async def gmail_sync(payload: GmailSyncRequest):
     if not payload.access_token:
         raise HTTPException(status_code=400, detail="access_token missing")
-    since_days = max(1, min(payload.since_days, 180))
-    max_messages = max(1, min(payload.max_messages, 50))
+    since_days = max(1, min(payload.since_days, 365))
+    max_messages = max(1, min(payload.max_messages, 500))
 
-    # Gmail search query
-    # Match known ecommerce senders OR look for common order/shipment keywords
-    from_clause = " OR ".join([f"from:{s}" for s in ECOM_SENDERS])
-    subject_terms = [
-        "order",
-        "order confirmation",
-        "order placed",
-        "invoice",
-        "shipped",
-        "dispatched",
-        "delivered",
-        "out for delivery",
-        "shipment",
-        "invoice",
-        "refund",
-        "return",
-        "exchange",
-        "delivery",
-        "estimated delivery",
-        "arriving",
-    ]
-    # Build subject: clauses, quoting multi-word phrases
-    subject_clause = " OR ".join(
-        [f'subject:"{t}"' if " " in t else f"subject:{t}" for t in subject_terms]
-    )
-    q = f"(({from_clause}) OR ({subject_clause})) newer_than:{since_days}d"
+    # Restrict discovery to known merchant domains. Sender validation and
+    # transaction-event classification are repeated on the fetched message.
+    domains = sorted({domain for values in MERCHANT_DOMAINS.values() for domain in values})
+    from_clause = " ".join(f"from:@{domain}" for domain in domains)
+    terms = ("order", "shipment", "shipped", "dispatched", "delivery", "delivered", "return", "refund", "exchange", "cancelled", "invoice", "arriving")
+    subject_clause = " ".join(f"subject:{term}" for term in terms)
+    q = f"{{{from_clause}}} {{{subject_clause}}} newer_than:{since_days}d"
 
     headers = {"Authorization": f"Bearer {payload.access_token}"}
     results: List[ParsedOrderItem] = []
@@ -1439,7 +1394,7 @@ async def gmail_sync(payload: GmailSyncRequest):
         try:
             # Loop with pagination to collect up to max_messages message ids
             msgs = []
-            page_token = None
+            page_token = payload.page_token
             remaining = max_messages
             while remaining > 0:
                 params = {"q": q, "maxResults": min(remaining, 100)}
@@ -1500,8 +1455,10 @@ async def gmail_sync(payload: GmailSyncRequest):
             logger.exception("Gmail list failed")
             raise HTTPException(status_code=502, detail=f"Gmail list failed: {e}")
 
-        # Fetch each message body sequentially (Gmail can rate-limit parallel)
+        # Parse each email as a transaction event, not a standalone order.
         collected: List[ParsedOrderItem] = []
+        failed_ids = []
+        skipped = 0
         for m in msgs:
             mid = m.get("id")
             if not mid:
@@ -1512,126 +1469,38 @@ async def gmail_sync(payload: GmailSyncRequest):
                     params={"format": "full"},
                     headers=headers,
                 )
+                if mres.status_code in (401, 403):
+                    raise HTTPException(status_code=mres.status_code, detail="Gmail access denied during message fetch; reconnect Gmail.")
                 mres.raise_for_status()
                 mdata = mres.json()
-            except Exception as e:
-                results.append(
-                    ParsedOrderItem(
-                        message_id=mid, parse_error=f"fetch failed: {e}"
-                    )
-                )
-                continue
-
-            hdrs = mdata.get("payload", {}).get("headers", [])
-            subject = _get_header(hdrs, "Subject")
-            frm = _get_header(hdrs, "From")
-            # Gmail internalDate is milliseconds; normalize all dates to aware UTC ISO.
-            date = gmail_date(mdata.get("internalDate"), _get_header(hdrs, "Date"))
-
-            body = _extract_message_body(mdata.get("payload", ""))
-            snippet = mdata.get("snippet") or ""
-            # Combine subject + snippet + first 6k of body for parsing
-            text = f"Subject: {subject}\nFrom: {frm}\n\n{body[:6000] or snippet}"
-
-            parsed_platform = _sender_platform(frm)
-            item = ParsedOrderItem(
-                message_id=mid,
-                email_subject=subject,
-                email_from=frm,
-                email_date=date,
-                platform=parsed_platform,
-            )
-            try:
-                pr = await _gemini_parse_text(text)
-                item.product_name = pr.product_name
-                # Never accept an LLM-extracted amount without corroborating email evidence.
-                item.price = None
-                if pr.platform:
-                    item.platform = pr.platform
-                item.order_date = pr.order_date
-                item.expected_delivery = pr.expected_delivery
-                item.actual_delivery = None
-                item.quantity = pr.quantity or 1
-                item.order_id = None
-                item.status = None
-            except HTTPException as he:
-                item.parse_error = str(he.detail)
-            except Exception as e:
-                item.parse_error = str(e)
-
-            # Explicit email evidence only; avoid status phrases in quotations or predictions.
-            item.status = confirmed_status(subject, body)
-            body_analysis = _status_from_body(body, date)
-            if item.status == "Delivered":
-                item.actual_delivery = body_analysis.get("actual_delivery")
-                if not item.actual_delivery and date:
-                    item.actual_delivery = date[:10]
-            else:
-                item.actual_delivery = None
-
-            # Platform-specific deterministic extraction (high-precision heuristics)
-            try:
-                platform_guess = item.platform or parsed_platform
-                pext = _platform_specific_extract(platform_guess, body)
-                # Use deterministic values when LLM missed them
-                item.order_id = confirmed_order_id(body) or confirmed_order_id(subject or "")
-                if (not item.product_name or (item.product_name and len(item.product_name) < 5)) and pext.get("product_name"):
-                    item.product_name = pext.get("product_name")
-                item.price = confirmed_price(body) or confirmed_price(subject or "")
-                if not item.expected_delivery and pext.get("expected_delivery"):
-                    item.expected_delivery = pext.get("expected_delivery")
-                if not item.order_date and pext.get("order_date"):
-                    item.order_date = pext.get("order_date")
+                mime = mdata.get("payload") or {}
+                hdrs = mime.get("headers", [])
+                subject = _get_header(hdrs, "Subject")
+                frm = _get_header(hdrs, "From")
+                date = gmail_date(mdata.get("internalDate"), _get_header(hdrs, "Date"))
+                body = email_body(mime)
+                records = parse_order_message(mid, subject, frm, date, body)
+                if not records:
+                    skipped += 1
+                collected.extend(ParsedOrderItem(**record) for record in records)
+            except HTTPException:
+                raise
             except Exception:
-                pass
-
-            if not item.order_id:
-                item.order_id = confirmed_order_id(body) or confirmed_order_id(subject or "")
-
-            # Fallback: if product name is missing, try to extract from subject
-            if not item.product_name and subject:
-                # Try to extract from subject line (common Amazon format: "Your Amazon.in order of <product>")
-                # Also handle "Order confirmation for <product>"
-                import re as regex
-                match = regex.search(r"order of\s+(.+?)(?:\s+has|$)", subject, regex.IGNORECASE)
-                if match:
-                    item.product_name = match.group(1).strip()
-                else:
-                    match = regex.search(r"confirmation for\s+(.+?)(?:\s+has|$)", subject, regex.IGNORECASE)
-                    if match:
-                        item.product_name = match.group(1).strip()
-                    elif subject and not subject.startswith("Your") and not subject.startswith("Order"):
-                        # Use subject as fallback product name if it's not a generic prefix
-                        item.product_name = subject[:100]  # Limit to 100 chars
-
-            # Missing prices remain unknown, not zero or a random number.
-            item.price = confirmed_price(body) or confirmed_price(subject or "")
-            item.status = confirmed_status(subject, body)
-            if item.status != "Delivered":
-                item.actual_delivery = None
-
-            # Normalize product name to remove color/size variants
-            if item.product_name:
-                item.product_name = _normalize_product_name(item.product_name)
-
-            # Multiple explicitly labeled products are separate order line items.
-            product_names = explicit_products(body)
-            if product_names:
-                for name in product_names:
-                    line_item = item.copy(deep=True)
-                    line_item.product_name = _normalize_product_name(name)
-                    collected.append(line_item)
-            else:
-                collected.append(item)
-
-            # brief pacing to avoid rate limiting
+                # Failed fetches are diagnostic information, not fake orders.
+                failed_ids.append(mid)
             await asyncio.sleep(0.05)
 
-        # Match by platform, confirmed order ID and product; never merge unknown IDs
-        # just because their product names happen to be the same.
         results = merge_by_evidence(collected)
 
-    return {"count": len(results), "items": [r.dict() for r in results]}
+    return {
+        "count": len(results),
+        "items": [r.model_dump() for r in results],
+        "scanned_messages": len(msgs),
+        "skipped_messages": skipped,
+        "failed_message_ids": failed_ids,
+        "next_page_token": page_token,
+        "truncated": bool(page_token),
+    }
 
 
 app.include_router(api_router)
